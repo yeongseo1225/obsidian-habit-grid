@@ -1,0 +1,24 @@
+name: Bug Report
+description: Something isn't working as expected.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: report
+    attributes:
+      label: Tell us what happened
+      description: Answer the questions below in your own words. Screenshots are welcome, and short answers are fine.
+      value: |
+        **What happened?**
+
+
+        **What did you expect instead?**
+
+
+        **How can I reproduce it?**
+
+
+        **Obsidian version / Plugin version / OS:**
+
+    validations:
+      required: true

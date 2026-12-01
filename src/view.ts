@@ -1,7 +1,7 @@
 import { MarkdownRenderChild, normalizePath } from "obsidian";
 import type { Events, TAbstractFile } from "obsidian";
 import type { HabitGridPlugin } from "./plugin";
-import type { BlockOptions, CardOpts, CompactOpts, DateStr, Habit, TodayOpts } from "./types";
+import type { BlockOptions, CardOpts, CompactOpts, DateStr, Habit, RoutineInfo, RoutineOpts, TodayOpts } from "./types";
 import { tr } from "./i18n";
 import { addDays, fmt, toDate, weekStartOf } from "./dates";
 import { goalForMonth } from "./stats";
@@ -10,8 +10,10 @@ import { iconifyNav, stopEditorGrab } from "./ui";
 import { renderHabit } from "./render/habit";
 import { renderArchiveRow, renderCompact } from "./render/compact";
 import { renderTodayBar } from "./render/today";
+import { renderRoutineCard, routineGridBody } from "./render/routine";
+import { buildUnits, routineStats } from "./routines";
 
-type ViewName = "main" | "detail" | "archive" | "archdetail";
+type ViewName = "main" | "detail" | "archive" | "archdetail" | "routine";
 
 export class HabitView extends MarkdownRenderChild {
   plugin: HabitGridPlugin;
@@ -25,6 +27,11 @@ export class HabitView extends MarkdownRenderChild {
   openKey: string | null = null;
   mainYear: number | null = null;
   halfOffset = 0;
+  /** 습관 상세를 루틴 상세에서 열었다면 그 루틴의 key (뒤로가기가 루틴으로 돌아간다) */
+  from: string | null = null;
+  routineList: RoutineInfo[] = [];
+  routineYears: Record<string, number> = {};
+  todayClosed = new Set<string>();
 
   constructor(plugin: HabitGridPlugin, el: HTMLElement, source: string) {
     super(el);
@@ -130,6 +137,9 @@ export class HabitView extends MarkdownRenderChild {
       onMode: toggle ? (m: "day" | "week") => { settings.todayMode = m; void this.plugin.saveSettings().then(() => this.plugin.app.workspace.trigger("habit-grid:refresh")); } : null,
       onCheck: (h: Habit, ds: string) => this.plugin.recordCheck(h, ds, !h.set.has(ds)),
       onItems: (h: Habit, ds: string) => this.plugin.openItems(h, ds),
+      routines: new Map(this.routineList.map((r) => [r.name, r.color || this.opts.color || settings.color])),
+      routineOpen: (name: string) => !this.todayClosed.has(name),
+      onRoutineToggle: (name: string) => { if (this.todayClosed.has(name)) this.todayClosed.delete(name); else this.todayClosed.add(name); void this.render(); },
       onValue: (h: Habit, ds: string) => (h.kind === "measure" ? this.plugin.askValue(h.target, ds, h.entries.get(ds) || 0, h.unit, goalForMonth(h.monthGoals, ds.slice(0, 7))) : undefined),
     };
   }
@@ -142,6 +152,7 @@ export class HabitView extends MarkdownRenderChild {
     const wrap = createDiv({ cls: "hg-wrap" + (this.opts.habits ? "" : " hg-v24") });
     const loaded = await this.plugin.loadHabits(this.folderPath, this.opts.habits);
     const habits = loaded ? loaded.filter((h) => !h.archived) : null;
+    this.routineList = this.plugin.loadRoutines(this.folderPath);
     const archived = loaded ? loaded.filter((h) => h.archived) : [];
 
     if (habits === null) {
@@ -170,7 +181,9 @@ export class HabitView extends MarkdownRenderChild {
     } else {
       if (this.view === "detail" && !habits.find((x) => x.key === this.openKey)) this.view = "main";
       if (this.view === "archdetail" && !archived.find((x) => x.key === this.openKey)) this.view = "archive";
-      if (this.view === "detail" || this.view === "archdetail") this.renderDetail(wrap, habits, archived, colorOf);
+      if (this.view === "routine" && !this.routineList.find((x) => x.key === this.openKey)) this.view = "main";
+      if (this.view === "routine") this.renderRoutineDetail(wrap, habits, colorOf, today);
+      else if (this.view === "detail" || this.view === "archdetail") this.renderDetail(wrap, habits, archived, colorOf);
       else if (this.view === "archive") this.renderArchive(wrap, archived, colorOf, today);
       else this.renderMain(wrap, habits, archived, colorOf, today);
     }
@@ -180,9 +193,10 @@ export class HabitView extends MarkdownRenderChild {
     iconifyNav(wrap);
   }
 
-  go(view: ViewName, key?: string) {
+  go(view: ViewName, key?: string, from?: string) {
     this.view = view;
     this.openKey = key || null;
+    this.from = from || null;
     void this.render();
   }
 
@@ -224,6 +238,31 @@ export class HabitView extends MarkdownRenderChild {
       onExtend: (n: number) => this.plugin.extendPeriod(h, n),
       onArchive: () => this.plugin.setArchived(h, true),
     };
+  }
+
+  // 루틴 카드에 넘기는 값과 동작
+  routineOpts(r: RoutineInfo, today: Date, mode: "year" | "half", rangeStart: Date, rangeEnd: Date, rangeText: string): RoutineOpts {
+    const settings = this.plugin.prefs;
+    const isCurrent = today >= rangeStart && today <= rangeEnd;
+    return {
+      color: r.color || this.opts.color || settings.color, today, weekStart: settings.weekStart, mode, rangeStart, rangeEnd, rangeText,
+      isCurrent, refDate: isCurrent ? today : rangeEnd,
+      onColor: (evt: MouseEvent) => this.plugin.openColorMenu(evt, r.file, "", r.color),
+      onOpen: () => this.go("routine", r.key),
+      onMore: (evt: MouseEvent) => this.plugin.openRoutineMenu(evt, r),
+      folded: !!(settings.routineFolded || {})[r.name],
+      onFold: (v: boolean) => { settings.routineFolded = { ...settings.routineFolded, [r.name]: v }; void this.plugin.saveSettings(); void this.render(); },
+      onAdd: () => this.plugin.newHabit(r.name),
+      onCell: (h: Habit, ds: string) => this.cellClick(h, ds),
+      onKid: (h: Habit) => this.go("detail", h.key, r.key),
+    };
+  }
+
+  // 세부 습관 칸을 눌렀을 때: 체크는 켜고 끄고, 양은 값을 묻고, 항목 기록은 항목을 고른다 (오늘 줄과 같은 동작)
+  cellClick(h: Habit, ds: DateStr): void | Promise<unknown> {
+    if (h.kind !== "check") return this.plugin.askValue(h.target, ds, h.entries.get(ds) || 0, h.unit, goalForMonth(h.monthGoals, ds.slice(0, 7)));
+    if (h.isItems && h.set.has(ds)) return this.plugin.openItems(h, ds);
+    return this.plugin.recordCheck(h, ds, !h.set.has(ds));
   }
 
   // 노트 코드 블록의 보여줄 기간: year: 2025 / this, weeks: 20, 없으면 올해
@@ -313,11 +352,17 @@ export class HabitView extends MarkdownRenderChild {
       const endStr = fmt(addDays(toDate(h.period.start), h.period.days - 1));
       return h.period.start <= reStr && endStr >= rsStr;
     });
-    for (const h of visible) renderCompact(wrap, h, this.compactOpts(h, colorOf, today, mode, rangeStart, rangeEnd, rangeText));
+    // 루틴에 묶인 습관은 보이는 기간과 상관없이 루틴 카드 안에 모으고, 나머지는 하나씩 카드로 보여요
+    const shown = new Set(visible);
+    const inRoutine = (h: Habit) => !!h.routine && this.routineList.some((r) => r.name === h.routine.normalize("NFC"));
+    for (const u of buildUnits(habits.filter((h) => shown.has(h) || inRoutine(h)), this.routineList)) {
+      if (u.kind === "habit") renderCompact(wrap, u.h, this.compactOpts(u.h, colorOf, today, mode, rangeStart, rangeEnd, rangeText));
+      else renderRoutineCard(wrap, u.routine, u.kids, this.routineOpts(u.routine, today, mode, rangeStart, rangeEnd, rangeText));
+    }
 
     const foot = wrap.createDiv({ cls: "hg-foot" });
     const add = foot.createDiv({ cls: "hg-add", text: tr("＋ 새 습관") });
-    add.addEventListener("click", () => this.plugin.newHabit());
+    add.addEventListener("click", () => { void this.plugin.newHabit(); });
     stopEditorGrab(add);
     const rec = foot.createDiv({ cls: "hg-add", text: tr("지난 기록 채우기") });
     rec.addEventListener("click", () => this.plugin.openRecorder());
@@ -328,7 +373,8 @@ export class HabitView extends MarkdownRenderChild {
     const arch = this.view === "archdetail";
     const h = (arch ? archived : habits).find((x) => x.key === this.openKey);
     if (!h) return;
-    this.backBar(wrap, arch ? tr("보관함") : tr("목록"), () => this.go(arch ? "archive" : "main"), h.name, colorOf(h), arch ? null : (evt) => this.plugin.openHabitMenu(evt, h));
+    const fromR = !arch && this.from ? this.routineList.find((x) => x.key === this.from) : undefined;
+    this.backBar(wrap, arch ? tr("보관함") : fromR ? fromR.name : tr("목록"), () => (fromR ? this.go("routine", fromR.key) : this.go(arch ? "archive" : "main")), h.name, colorOf(h), arch ? null : (evt) => this.plugin.openHabitMenu(evt, h));
     if (arch) {
       const ban = wrap.createDiv({ cls: "hg-archbanner" });
       const lastDs = [...h.set].sort().pop();
@@ -338,6 +384,63 @@ export class HabitView extends MarkdownRenderChild {
       stopEditorGrab(b);
     }
     this.fullCard(wrap, h, colorOf, arch, true);
+  }
+
+  // 루틴 상세: 통계 → 루틴 전체 격자 → 세부 습관 카드 → 새 습관 추가
+  renderRoutineDetail(wrap: HTMLElement, habits: Habit[], colorOf: (h: Habit) => string, today: Date) {
+    const r = this.routineList.find((x) => x.key === this.openKey);
+    if (!r) return;
+    const settings = this.plugin.prefs;
+    const kids = habits.filter((h) => (h.routine || "").normalize("NFC") === r.name);
+    const color = r.color || this.opts.color || settings.color;
+    this.backBar(wrap, tr("목록"), () => this.go("main"), r.name, color, (evt) => this.plugin.openRoutineMenu(evt, r));
+    const st = routineStats(kids, today);
+    const year = this.routineYears[r.key] || today.getFullYear();
+    const rs = new Date(year, 0, 1), re = new Date(year, 11, 31);
+    const rsStr = fmt(rs), reStr = fmt(re);
+    let fullDays = 0;
+    for (const ds of st.full) if (ds >= rsStr && ds <= reStr) fullDays++;
+
+    const stats = wrap.createDiv({ cls: "hg-stats" });
+    stats.style.setProperty("--hg-on", color || "var(--interactive-accent)");
+    const stat = (value: number | string, unit: string, label: string, accent?: boolean) => {
+      const box = stats.createDiv({ cls: "hg-stat" + (accent ? " is-accent" : "") });
+      const v = box.createDiv({ cls: "hg-stat-value" });
+      v.createSpan({ text: String(value) });
+      v.createSpan({ cls: "hg-stat-unit", text: unit });
+      box.createDiv({ cls: "hg-stat-label", text: label });
+    };
+    stat(st.todayDone, `/${st.todayTotal}`, tr("오늘"), st.todayTotal > 0 && st.todayDone >= st.todayTotal);
+    stat(st.weekPct, "%", tr("최근 7일 해낸 비율"));
+    stat(fullDays, tr("일"), tr("{0}년 다 한 날", year));
+    stat(st.streak, tr("일"), tr("다 한 날 연속"), st.streak > 0);
+
+    const o = this.routineOpts(r, today, "year", rs, re, tr("{0}년", year));
+    const card = wrap.createDiv({ cls: "hg-card hg-compact is-measure hg-routine" });
+    if (color) card.style.setProperty("--hg-on", color);
+    const head = card.createDiv({ cls: "hg-head" });
+    head.createSpan({ cls: "hg-name", text: tr("루틴 전체") });
+    const nav = head.createDiv({ cls: "hg-yearnav" });
+    const yb = (text: string, aria: string, enabled: boolean, fn: () => void) => {
+      const b = nav.createEl("button", { cls: "hg-yearbtn", text });
+      b.setAttr("aria-label", aria);
+      stopEditorGrab(b);
+      if (!enabled) b.addClass("is-disabled"); else b.addEventListener("click", () => { fn(); void this.render(); });
+    };
+    yb("‹", tr("이전 해"), true, () => { this.routineYears[r.key] = year - 1; });
+    nav.createSpan({ cls: "hg-year hg-year-wide", text: String(year) });
+    yb("›", tr("다음 해"), year < today.getFullYear(), () => { this.routineYears[r.key] = year + 1; });
+    if (kids.length) routineGridBody(card, r, kids, st, o);
+    else card.createDiv({ cls: "hg-rempty", text: tr("아직 습관이 없어요. 아래 버튼으로 첫 습관을 넣어 보세요.") });
+
+    wrap.createDiv({ cls: "hg-rsubtitle", text: tr("세부 습관 {0}", kids.length) });
+    for (const h of kids) {
+      const co = this.compactOpts(h, colorOf, today, "year", rs, re, tr("{0}년", year));
+      renderCompact(wrap, h, { ...co, onOpen: () => this.go("detail", h.key, r.key) });
+    }
+    const add = wrap.createDiv({ cls: "hg-add hg-radd-lg", text: tr("＋ 이 루틴에 새 습관 추가") });
+    add.addEventListener("click", () => { void this.plugin.newHabit(r.name); });
+    stopEditorGrab(add);
   }
 
   renderArchive(wrap: HTMLElement, archived: Habit[], colorOf: (h: Habit) => string, today: Date) {

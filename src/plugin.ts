@@ -9,6 +9,8 @@ import { writeQty } from "./format";
 import { convertAmount, itemsLine, knownItems, mergeItems, parseDates, parseEntries, parseItemLines, splitItem, parseLog, parseSkips, parseTitle } from "./parse";
 import { dedupeLog, planImport, rewriteDay, safeFileName, upsertDays } from "./importLog";
 import { MAC_SYNC_FILES } from "./macSyncFiles";
+import { buildUnits, unitNames } from "./routines";
+import type { Unit } from "./routines";
 import { HabitView } from "./view";
 import { ConfirmModal, DateModal, NumberModal, PeriodModal } from "./modals/simple";
 import { GoalsModal } from "./modals/goals";
@@ -17,16 +19,18 @@ import { ItemsModal } from "./modals/items";
 import { NewHabitModal } from "./modals/newHabit";
 import type { NewHabitResult } from "./modals/newHabit";
 import { HabitGridSettingTab } from "./settingTab";
-import type { DateStr, Dict, WriteTarget, Frontmatter, Habit, HabitBase, HabitTarget, ItemMap, MonthDays, MonthMap, Prefs } from "./types";
+import type { DateStr, Dict, WriteTarget, Frontmatter, Habit, HabitBase, HabitTarget, ItemMap, MonthDays, MonthMap, Prefs, RoutineInfo } from "./types";
 
 export class HabitGridPlugin extends Plugin {
   prefs!: Prefs;
   importing: Promise<void> | null = null;
+  /** 마지막으로 읽은 루틴 목록 (⋯ 메뉴가 바로 쓴다) */
+  routines: RoutineInfo[] = [];
 
   async onload() {
     const saved = ((await this.loadData()) as Record<string, unknown> | null) || {};
     // 지금 쓰는 설정만 읽는다 (예전 버전에서 남은 키는 버린다)
-    const known = [...Object.keys(DEFAULT_SETTINGS), "habitOrder", "modes", "logCursor"];
+    const known = [...Object.keys(DEFAULT_SETTINGS), "habitOrder", "modes", "logCursor", "goalsFolded", "routineFolded"];
     this.prefs = { ...DEFAULT_SETTINGS, ...(Object.fromEntries(Object.entries(saved).filter(([k]) => known.includes(k))) as Partial<Prefs>) };
     setLang(resolveLang(this.prefs.lang));
     this.registerMarkdownCodeBlockProcessor("habit", (source, el, ctx) => {
@@ -37,7 +41,7 @@ export class HabitGridPlugin extends Plugin {
     this.addRibbonIcon("layout-grid", tr("습관 대시보드 열기"), () => this.openDashboard());
     this.addCommand({ id: "open-dashboard", name: tr("습관 대시보드 열기"), callback: () => this.openDashboard() });
     this.addCommand({ id: "setup", name: tr("습관 폴더와 대시보드 만들기"), callback: () => this.setup(true) });
-    this.addCommand({ id: "new-habit", name: tr("새 습관 만들기"), callback: () => this.newHabit() });
+    this.addCommand({ id: "new-habit", name: tr("새 습관 만들기"), callback: () => { void this.newHabit(); } });
     this.addCommand({
       id: "insert-today-view", name: tr("일간·주간 기록 코드 넣기"),
       editorCallback: (editor) => editor.replaceSelection("```habit\nview: today\n```\n"),
@@ -202,6 +206,7 @@ export class HabitGridPlugin extends Plugin {
         target: g, file: g.main ?? null, logDates, items: isItems || items.size ? items : null, itemsLog: logItems, itemsFile: fileItems, isItems,
         archived: !!fmGet(fm, "archived"), startDate: ps,
         hiddenItems: asArray(fmGet(fm, "hiddenItems")).map(String),
+        routine: nfc(asString(fmGet(fm, "routine"))),
       };
 
       if (!unitRaw && !logUnit) {
@@ -230,6 +235,81 @@ export class HabitGridPlugin extends Plugin {
         explicit, inferred, monthGoals: { ...inferred, ...explicit } });
     }
     return out;
+  }
+
+  // 루틴(묶음) 파일: <습관 폴더>/<routineDir>/이름.md. 파일 이름이 루틴 이름이고, 색 같은 설정은 속성에 둔다.
+  // 루틴에 들어간 습관은 자기 파일에 `루틴: 이름` 속성을 갖는다
+  loadRoutines(folderPath: string): RoutineInfo[] {
+    const folder = this.app.vault.getAbstractFileByPath(folderPath);
+    if (!(folder instanceof TFolder)) { this.routines = []; return []; }
+    const nfc = (x: string) => x.normalize("NFC");
+    const dirName = this.prefs.routineDir || "routine";
+    const dir = folder.children.find((c) => c instanceof TFolder && nfc(c.name) === nfc(dirName));
+    const list = mdFiles(dir).map((f): RoutineInfo => {
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
+      return { name: nfc(f.basename), key: `${folderPath}/${dirName}/${nfc(f.basename)}`, file: f, color: asString(fmGet(fm, "color")) };
+    }).sort((a, b) => a.name.localeCompare(b.name, "ko"));
+    this.routines = list;
+    return list;
+  }
+
+  routinePath(name: string) { return normalizePath(`${this.prefs.folder}/${this.prefs.routineDir || "routine"}/${name}.md`); }
+  async ensureRoutineDir() {
+    const { vault } = this.app;
+    for (const p of [normalizePath(this.prefs.folder), normalizePath(`${this.prefs.folder}/${this.prefs.routineDir || "routine"}`)]) {
+      if (!vault.getAbstractFileByPath(p)) await vault.createFolder(p);
+    }
+  }
+
+  // 루틴 파일을 만든다. 이미 있으면 그대로 두고 그 이름을 돌려준다. 이름을 못 쓰면 빈 문자열
+  async createRoutineFile(name: string) {
+    const safe = safeFileName(name);
+    if (!safe) return "";
+    const path = this.routinePath(safe);
+    if (!(this.app.vault.getAbstractFileByPath(path) instanceof TFile)) {
+      await this.ensureRoutineDir();
+      await this.app.vault.create(path, "");
+    }
+    return safe;
+  }
+
+  // 습관을 루틴에 넣거나(이름) 뺀다(빈 문자열)
+  async setRoutine(h: Habit, name: string, silent = false) {
+    const file = await this.mainFileOf(h.target, h.kind === "measure" ? h.unit : null);
+    await this.app.fileManager.processFrontMatter(file, (fm: Frontmatter) => {
+      if (name) fmSet(fm, "routine", name, this.keyStyle()); else fmDel(fm, "routine");
+    });
+    if (!silent) new Notice(name ? tr("'{0}'을 '{1}' 루틴에 넣었어요", h.name, name) : tr("'{0}'을 루틴에서 뺐어요", h.name));
+    this.app.workspace.trigger("habit-grid:refresh");
+  }
+
+  // 루틴을 푼다: 묶인 습관은 그대로 남고 루틴 카드만 사라진다. 기록은 지워지지 않는다
+  ungroupRoutine(r: RoutineInfo) {
+    new ConfirmModal(this.app, {
+      title: tr("'{0}' 루틴을 풀까요?", r.name),
+      desc: [tr("묶여 있던 습관은 그대로 남아서 따로따로 보여요. 기록은 지워지지 않아요.")],
+      okText: tr("루틴 풀기"),
+      onOk: async () => {
+        const nfc = (x: string) => x.normalize("NFC");
+        const all = (await this.loadHabits(normalizePath(this.prefs.folder))) || [];
+        for (const h of all) if (nfc(h.routine || "") === nfc(r.name)) await this.setRoutine(h, "", true);
+        await this.app.vault.trash(r.file, true);
+        new Notice(tr("'{0}' 루틴을 풀었어요", r.name));
+        this.app.workspace.trigger("habit-grid:refresh");
+      },
+    }).open();
+  }
+
+  openRoutineMenu(evt: MouseEvent, r: RoutineInfo) {
+    const menu = new Menu();
+    menu.addItem((i: MenuItem) => i.setTitle(tr("색 바꾸기")).setIcon("palette").onClick(() => this.openColorMenu(evt, r.file, "", r.color)));
+    menu.addItem((i: MenuItem) => i.setTitle(tr("이 루틴에 새 습관 추가")).setIcon("plus").onClick(() => { void this.newHabit(r.name); }));
+    menu.addSeparator();
+    menu.addItem((i: MenuItem) => i.setTitle(tr("위로 옮기기")).setIcon("arrow-up").onClick(() => this.moveRoutine(r, -1)));
+    menu.addItem((i: MenuItem) => i.setTitle(tr("아래로 옮기기")).setIcon("arrow-down").onClick(() => this.moveRoutine(r, 1)));
+    menu.addSeparator();
+    menu.addItem((i: MenuItem) => i.setTitle(tr("루틴 풀기")).setIcon("ungroup").onClick(() => this.ungroupRoutine(r)));
+    menu.showAtMouseEvent(evt);
   }
 
   // 로그에서 같은 날짜·제목의 중복 줄을 지운다. 먼저 새 줄을 모두 습관 파일로 옮기고, 지운 줄 수를 돌려준다.
@@ -377,9 +457,37 @@ export class HabitGridPlugin extends Plugin {
     menu.addSeparator();
     menu.addItem((i: MenuItem) => i.setTitle(tr("시작일 바꾸기")).setIcon("calendar").onClick(() => this.askStart(h)));
     menu.addItem((i: MenuItem) => i.setTitle(tr("지난 기록 채우기")).setIcon("calendar-check").onClick(() => this.openRecorder()));
+    this.addRoutineItems(menu, h);
     menu.addSeparator();
     menu.addItem((i: MenuItem) => i.setTitle(tr("보관함으로 옮기기")).setIcon("archive").onClick(() => this.setArchived(h, true)));
     menu.showAtMouseEvent(evt);
+  }
+
+  // ⋯ 메뉴의 루틴 항목: 루틴으로 옮기기(루틴 고르기), 루틴에서 빼기
+  addRoutineItems(menu: Menu, h: Habit) {
+    const cur = (h.routine || "").normalize("NFC");
+    const others = this.routines.filter((r) => r.name !== cur);
+    const inRoutine = !!cur && this.routines.some((r) => r.name === cur);
+    if (!others.length && !inRoutine) return;
+    menu.addSeparator();
+    if (others.length) {
+      let flatFrom = -1;
+      menu.addItem((i: MenuItem) => {
+        i.setIcon("layers");
+        const withSub = i as MenuItem & { setSubmenu?: () => Menu };
+        if (typeof withSub.setSubmenu === "function") {
+          i.setTitle(tr("루틴으로 옮기기"));
+          const sub = withSub.setSubmenu();
+          for (const r of others) sub.addItem((s: MenuItem) => s.setTitle(r.name).onClick(() => { void this.setRoutine(h, r.name); }));
+        } else {
+          // 하위 메뉴를 못 쓰는 옵시디언에서는 루틴마다 항목을 따로 둔다
+          i.setTitle(tr("루틴으로 옮기기 · {0}", others[0].name)).onClick(() => { void this.setRoutine(h, others[0].name); });
+          flatFrom = 1;
+        }
+      });
+      if (flatFrom > 0) for (const r of others.slice(flatFrom)) menu.addItem((i: MenuItem) => i.setTitle(tr("루틴으로 옮기기 · {0}", r.name)).setIcon("layers").onClick(() => { void this.setRoutine(h, r.name); }));
+    }
+    if (inRoutine) menu.addItem((i: MenuItem) => i.setTitle(tr("루틴에서 빼기")).setIcon("log-out").onClick(() => { void this.setRoutine(h, ""); }));
   }
 
   // 기간 관련 메뉴 항목 (카드 ⋯ 메뉴와 기간 칩 메뉴가 같이 쓴다)
@@ -426,18 +534,48 @@ export class HabitGridPlugin extends Plugin {
     });
     new Notice(n === 0 ? tr("'{0}'은 기간 없이 계속해요", h.name) : tr("'{0}' 기간을 늘렸어요", h.name));
   }
-  async moveHabit(h: Habit, delta: number) {
+  // 메인 화면 순서를 저장한다 (루틴에 묶인 습관은 루틴 안에서 이어서 저장)
+  async saveUnitOrder(units: Unit[]) {
     const nfc = (x: string) => x.normalize("NFC");
-    const all = (await this.loadHabits(normalizePath(this.prefs.folder))) || [];
-    const names = all.filter((x) => !x.archived).map((x) => nfc(x.name));
-    const i = names.indexOf(nfc(h.name));
-    const j = i + delta;
-    if (i < 0 || j < 0 || j >= names.length) { new Notice(delta < 0 ? tr("이미 맨 위예요") : tr("이미 맨 아래예요")); return; }
-    [names[i], names[j]] = [names[j], names[i]];
+    const names = units.flatMap(unitNames).map(nfc);
     const rest = (this.prefs.habitOrder || []).filter((n) => !names.includes(nfc(n)));
     this.prefs.habitOrder = [...names, ...rest];
     await this.saveSettings();
     this.app.workspace.trigger("habit-grid:refresh");
+  }
+  async loadUnits() {
+    const folderPath = normalizePath(this.prefs.folder);
+    const all = ((await this.loadHabits(folderPath)) || []).filter((x) => !x.archived);
+    return buildUnits(all, this.loadRoutines(folderPath));
+  }
+  // 습관 하나를 위/아래로: 루틴 안의 습관은 같은 루틴 안에서, 혼자 있는 습관은 다른 카드(루틴 포함) 사이에서 움직인다
+  async moveHabit(h: Habit, delta: number) {
+    const nfc = (x: string) => x.normalize("NFC");
+    const units = await this.loadUnits();
+    const idx = units.findIndex((u) => (u.kind === "habit" ? nfc(u.h.name) === nfc(h.name) : u.kids.some((k) => nfc(k.name) === nfc(h.name))));
+    if (idx < 0) return;
+    const u = units[idx];
+    let moved = false;
+    if (u.kind === "routine") {
+      const i = u.kids.findIndex((k) => nfc(k.name) === nfc(h.name)), j = i + delta;
+      if (j >= 0 && j < u.kids.length) { [u.kids[i], u.kids[j]] = [u.kids[j], u.kids[i]]; moved = true; }
+    } else {
+      let j = idx + delta;
+      while (j >= 0 && j < units.length && unitNames(units[j]).length === 0) j += delta;
+      if (j >= 0 && j < units.length) { [units[idx], units[j]] = [units[j], units[idx]]; moved = true; }
+    }
+    if (!moved) { new Notice(delta < 0 ? tr("이미 맨 위예요") : tr("이미 맨 아래예요")); return; }
+    await this.saveUnitOrder(units);
+  }
+  async moveRoutine(r: RoutineInfo, delta: number) {
+    const units = await this.loadUnits();
+    const idx = units.findIndex((u) => u.kind === "routine" && u.routine.name === r.name);
+    if (idx < 0 || !unitNames(units[idx]).length) { new Notice(tr("습관을 넣은 뒤에 순서를 바꿀 수 있어요")); return; }
+    let j = idx + delta;
+    while (j >= 0 && j < units.length && unitNames(units[j]).length === 0) j += delta;
+    if (j < 0 || j >= units.length) { new Notice(delta < 0 ? tr("이미 맨 위예요") : tr("이미 맨 아래예요")); return; }
+    [units[idx], units[j]] = [units[j], units[idx]];
+    await this.saveUnitOrder(units);
   }
   // 습관의 항목 기록을 켜거나 끈다. 켜면 같은 이름으로 시작하는 미리 알림도 항목으로 모인다
   async toggleItems(h: Habit) {
@@ -677,11 +815,31 @@ export class HabitGridPlugin extends Plugin {
     }).open();
   }
 
-  newHabit() {
-    new NewHabitModal(this.app, async ({ name, kind, unit, goal, freq, days, period, start }: NewHabitResult) => {
+  async newHabit(routine?: string) {
+    const folderPath = normalizePath(this.prefs.folder);
+    const nfc = (x: string) => x.normalize("NFC");
+    const routines = this.loadRoutines(folderPath).map((r) => r.name);
+    const habits = ((await this.loadHabits(folderPath)) || []).filter((h) => !h.archived).map((h) => ({ name: h.name, routine: routines.includes(nfc(h.routine || "")) ? nfc(h.routine) : "" }));
+    new NewHabitModal(this.app, async (res: NewHabitResult) => {
+      const { name, kind, unit, goal, freq, days, period, start } = res;
+      // 루틴(묶음): 루틴 파일을 만들고 고른 습관을 넣는다
+      if (kind === "routine") {
+        const safe = safeFileName(name);
+        if (!safe) { new Notice(tr("이름을 적어 주세요")); return; }
+        if (this.app.vault.getAbstractFileByPath(this.routinePath(safe))) { new Notice(tr("같은 이름의 루틴이 이미 있어요")); return; }
+        await this.createRoutineFile(safe);
+        if (res.members.length) {
+          const all = (await this.loadHabits(folderPath)) || [];
+          for (const m of res.members) { const h = all.find((x) => nfc(x.name) === nfc(m)); if (h) await this.setRoutine(h, safe, true); }
+        }
+        new Notice(tr("'{0}' 루틴을 만들었어요", safe));
+        this.app.workspace.trigger("habit-grid:refresh");
+        return;
+      }
       const path = this.habitFilePath(name);
       if (this.app.vault.getAbstractFileByPath(path)) { new Notice(tr("같은 이름의 습관이 이미 있어요")); return; }
       await this.ensureHabitDir();
+      const routineName = res.routine ? (res.newRoutine ? await this.createRoutineFile(res.routine) : res.routine) : "";
       const key = monthKey(new Date());
       const style = this.keyStyle();
       const fm: string[] = [];
@@ -695,10 +853,11 @@ export class HabitGridPlugin extends Plugin {
       fm.push(`${fmKey("start", style)}: ${start || fmt(new Date())}`);
       // 항목 기록: 미리 알림 제목이 '이름 + 내용'이면 내용이 이 습관의 항목으로 모인다
       if (kind === "items") fm.push(`${fmKey("items", style)}: true`);
+      if (routineName) fm.push(`${fmKey("routine", style)}: ${JSON.stringify(routineName)}`);
       await this.app.vault.create(path, fm.length ? `---\n${fm.join("\n")}\n---\n` : "");
       new Notice(kind === "measure" ? tr("'{0}' 습관을 만들었어요. 대시보드에서 칸을 눌러 기록하세요", name) : tr("'{0}' 습관을 만들었어요", name));
       this.app.workspace.trigger("habit-grid:refresh");
-    }).open();
+    }, { routines, habits, routine: routine ? nfc(routine) : "" }).open();
   }
 
   async saveSettings() { await this.saveData(this.prefs); }

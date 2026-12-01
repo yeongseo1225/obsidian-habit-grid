@@ -5,24 +5,37 @@ import { DAY_NAMES, tr, unitLabel } from "../i18n";
 import { addDays, fmt, toDate } from "../dates";
 import { daysLabel, fmtNum } from "../format";
 
-export type NewHabitKind = "check" | "measure" | "items";
+export type NewHabitKind = "check" | "measure" | "items" | "routine";
 export interface NewHabitResult {
   name: string; kind: NewHabitKind; unit: string; goal: number; start: string; freq: number; days: number[]; period: number;
+  /** 넣을 루틴 이름 ("" = 안 넣음). newRoutine이면 아직 없는 새 루틴 */
+  routine: string; newRoutine: boolean;
+  /** 종류가 루틴일 때 묶을 습관 이름 */
+  members: string[];
+}
+export interface NewHabitContext {
+  routines: string[];
+  habits: { name: string; routine: string }[];
+  /** 창을 열 때 미리 골라 둘 루틴 */
+  routine?: string;
 }
 interface NewHabitState {
   name: string; kind: NewHabitKind; unit: string; customUnit: string; goalH: string; goalM: string; goalN: string;
   freq: number; mode: "count" | "days"; days: number[]; period: number; customPeriod: boolean; start: string;
+  routine: string; newRoutine: boolean; members: string[];
 }
 
 // 새 습관 만들기 창
 export class NewHabitModal extends Modal {
   private onSubmit: (r: NewHabitResult) => void | Promise<void>;
-  constructor(app: App, onSubmit: (r: NewHabitResult) => void | Promise<void>) { super(app); this.onSubmit = onSubmit; }
+  private ctx: NewHabitContext;
+  constructor(app: App, onSubmit: (r: NewHabitResult) => void | Promise<void>, ctx?: NewHabitContext) { super(app); this.onSubmit = onSubmit; this.ctx = ctx || { routines: [], habits: [] }; }
   onOpen() {
     const { contentEl } = this;
     contentEl.addClass("hg-nh");
     this.titleEl.setText(tr("새 습관"));
-    const S: NewHabitState = { name: "", kind: "check", unit: UNIT_HOURS, customUnit: "", goalH: "", goalM: "", goalN: "", freq: 0, mode: "count", days: [], period: 0, customPeriod: false, start: "" };
+    const S: NewHabitState = { name: "", kind: "check", unit: UNIT_HOURS, customUnit: "", goalH: "", goalM: "", goalN: "", freq: 0, mode: "count", days: [], period: 0, customPeriod: false, start: "", routine: this.ctx.routine || "", newRoutine: false, members: [] };
+    const ctx = this.ctx;
     const today = new Date();
     S.start = fmt(today);
     const md = (d: Date) => `${d.getMonth() + 1}/${d.getDate()}`;
@@ -63,11 +76,19 @@ export class NewHabitModal extends Modal {
       sumBox.empty();
       sumBox.createDiv({ cls: "hg-nh-sumt", text: tr("이렇게 만들어져요") });
       const parts: string[] = [];
+      if (S.kind === "routine") {
+        parts.push(tr("루틴"), S.members.length ? tr("습관 {0}개", S.members.length) : tr("습관 없음"));
+        const line = sumBox.createDiv({ cls: "hg-nh-sumline" });
+        line.createEl("b", { text: S.name || tr("이름") });
+        line.createSpan({ text: parts.join(" · ") });
+        return;
+      }
       if (S.kind === "measure") { const g = goalText(); parts.push(g ? tr("하루 {0}", g) : tr("{0} 기록", unitLabel(unitName()) || tr("단위"))); }
       else if (S.kind === "items") parts.push(tr("항목 기록"));
       else parts.push(tr("기본"));
       parts.push(S.mode === "days" && S.days.length && S.days.length < 7 ? daysLabel(S.days) : (S.mode === "count" && S.freq ? tr("주 {0}회", S.freq) : tr("매일")));
       if (S.period > 0 && S.kind !== "measure") parts.push(tr("{0}일 챌린지", S.period));
+      if (S.routine) parts.push(S.routine);
       const line = sumBox.createDiv({ cls: "hg-nh-sumline" });
       line.createEl("b", { text: S.name || tr("이름") });
       line.createSpan({ text: parts.join(" · ") });
@@ -95,6 +116,7 @@ export class NewHabitModal extends Modal {
         ["check", tr("기본"), tr("했는지만 체크해요 · 예: 영양제 먹기")],
         ["measure", tr("양 기록"), tr("시간·쪽·km처럼 양을 적어요 · 예: 공부 2시간")],
         ["items", tr("항목 기록"), tr("이 습관 안에서 한 것을 하나씩 적어요 · 예: 운동 → 스쿼트, 플랭크")],
+        ["routine", tr("루틴 (묶음)"), tr("여러 습관을 한 카드로 묶어요 · 예: 아침 루틴 → 목 풀기, 물 한 잔")],
       ];
       for (const [k, t, sub] of kinds) {
         const card = ks.createDiv({ cls: "hg-nh-kind" + (S.kind === k ? " is-on" : "") });
@@ -127,6 +149,8 @@ export class NewHabitModal extends Modal {
           }
         }
       }
+      nameIn.placeholder = S.kind === "routine" ? tr("예: 아침 루틴") : tr("예: 공부");
+      if (S.kind === "routine") { drawMembers(); sum(); return; }
       // 얼마나 자주
       const fs = body.createDiv({ cls: "hg-nh-sec" });
       lab(fs, tr("얼마나 자주"), tr("달마다 바꿀 수 있어요"));
@@ -166,7 +190,38 @@ export class NewHabitModal extends Modal {
       const sin = ss.createEl("input", { type: "date", cls: "hg-nh-input hg-nh-date" });
       sin.value = S.start;
       sin.addEventListener("change", () => { S.start = sin.value || fmt(today); draw(); });
+      // 루틴에 넣기 (선택)
+      const rs = body.createDiv({ cls: "hg-nh-sec" });
+      lab(rs, tr("루틴에 넣기"), tr("선택 · 안 넣어도 돼요"));
+      const rr = rs.createDiv({ cls: "hg-nh-chips" });
+      chip(rr, tr("없음"), !S.newRoutine && !S.routine, () => { S.routine = ""; S.newRoutine = false; draw(); });
+      for (const r of ctx.routines) chip(rr, r, !S.newRoutine && S.routine === r, () => { S.routine = r; S.newRoutine = false; draw(); });
+      chip(rr, tr("새 루틴 +"), S.newRoutine, () => { S.newRoutine = true; S.routine = ""; draw(); });
+      if (S.newRoutine) {
+        const ni = rs.createEl("input", { type: "text", cls: "hg-nh-input", attr: { placeholder: tr("예: 아침 루틴") } });
+        ni.value = S.routine;
+        ni.addEventListener("input", () => { S.routine = ni.value.trim(); sum(); });
+        window.setTimeout(() => ni.focus(), 30);
+      }
       sum();
+    };
+
+    // 종류가 루틴일 때: 묶을 습관 고르기
+    const drawMembers = () => {
+      const ms = body.createDiv({ cls: "hg-nh-sec" });
+      lab(ms, tr("묶을 습관"), tr("나중에 더 넣거나 뺄 수 있어요"));
+      const box = ms.createDiv({ cls: "hg-nh-mem" });
+      if (!ctx.habits.length) box.createDiv({ cls: "hg-nh-note", text: tr("아직 묶을 습관이 없어요. 루틴을 만든 뒤 카드의 '새 습관 추가'로 넣을 수 있어요.") });
+      for (const h of ctx.habits) {
+        const locked = !!h.routine;
+        const on = S.members.includes(h.name);
+        const row = box.createDiv({ cls: "hg-nh-memrow" + (locked ? " is-locked" : "") });
+        row.createSpan({ cls: "hg-nh-box" + (on ? " is-on" : ""), text: on ? "✓" : "" });
+        row.createSpan({ cls: "hg-nh-memname", text: h.name });
+        if (locked) row.createSpan({ cls: "hg-nh-hint", text: tr("{0}에 있음", h.routine) });
+        else row.addEventListener("click", () => { S.members = on ? S.members.filter((x) => x !== h.name) : [...S.members, h.name]; draw(); });
+      }
+      ms.createDiv({ cls: "hg-nh-note", text: tr("빈도와 기간은 묶은 습관마다 따로 정해요. 습관 하나는 루틴 하나에만 들어가요.") });
     };
 
     ok.addEventListener("click", () => {
@@ -174,11 +229,12 @@ export class NewHabitModal extends Modal {
       if (S.kind === "measure" && !unitName()) { new Notice(tr("단위를 적어 주세요")); return; }
       this.close();
       void this.onSubmit({
+        routine: S.kind === "routine" ? "" : S.routine, newRoutine: S.kind !== "routine" && S.newRoutine && !!S.routine, members: S.kind === "routine" ? S.members : [],
         name: S.name, kind: S.kind,
         unit: S.kind === "measure" ? unitName() : "",
         goal: S.kind === "measure" ? goalValue() : 0,
         start: S.start,
-        freq: S.mode === "count" ? S.freq : 0, days: S.mode === "days" && S.days.length > 0 && S.days.length < 7 ? S.days : [], period: S.kind === "measure" ? 0 : (S.period > 0 ? S.period : 0),
+        freq: S.mode === "count" ? S.freq : 0, days: S.mode === "days" && S.days.length > 0 && S.days.length < 7 ? S.days : [], period: S.kind === "measure" || S.kind === "routine" ? 0 : (S.period > 0 ? S.period : 0),
       });
     });
     draw();

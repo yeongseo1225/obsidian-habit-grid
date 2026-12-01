@@ -4,7 +4,7 @@ import type { Frontmatter } from "./types";
 
 // Habit file properties. The first name is the Korean name, the second the English one.
 // Older files use the Korean names; English names are read everywhere and written when chosen.
-export type FmName = "unit" | "monthGoals" | "weeklyTimes" | "weekdays" | "duration" | "start" | "archived" | "hiddenItems" | "items" | "color";
+export type FmName = "unit" | "monthGoals" | "weeklyTimes" | "weekdays" | "duration" | "start" | "archived" | "hiddenItems" | "items" | "color" | "routine";
 export const FM: Record<FmName, string[]> = {
   unit: ["단위", "unit"],
   monthGoals: ["월별목표", "monthGoals"],
@@ -16,6 +16,7 @@ export const FM: Record<FmName, string[]> = {
   hiddenItems: ["숨긴항목", "hiddenItems"],
   items: ["항목", "items"],
   color: ["색", "color"],
+  routine: ["루틴", "routine"],
 };
 
 const UNIT_EN: Record<string, string> = { [UNIT_HOURS]: "hours", [UNIT_MINUTES]: "minutes", [UNIT_PAGES]: "pages" };

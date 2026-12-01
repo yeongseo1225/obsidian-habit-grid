@@ -50,7 +50,7 @@ export function compactGrid(card: HTMLElement, h: Habit, o: CompactOpts) {
           cell.addClass("is-level");
           cell.style.setProperty("--hg-level", `${g ? Math.round(34 + 66 * Math.min(1, v / g)) : 100}%`);
         }
-        cell.setAttr("aria-label", tr("{0}월 {1}일 · {2}", date.getMonth() + 1, date.getDate(), v ? fmtQty(v, h.kind === "measure" ? h.unit : "") : tr("기록 없음")));
+        cell.setAttr("aria-label", o.cellLabel ? o.cellLabel(ds, v) : tr("{0}월 {1}일 · {2}", date.getMonth() + 1, date.getDate(), v ? fmtQty(v, h.kind === "measure" ? h.unit : "") : tr("기록 없음")));
         if (o.onValue) { cell.addClass("is-clickable"); cell.addEventListener("click", () => { void o.onValue?.(ds, v); }); }
       } else {
         const on = h.set.has(ds);

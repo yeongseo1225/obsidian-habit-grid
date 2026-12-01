@@ -211,12 +211,23 @@ export function renderTodayBar(parent: HTMLElement, habits: Habit[], today: Date
     const side = opts.onMode || opts.onCollapse ? head.createSpan({ cls: "hg-todayright" }) : head;
     if (opts.onCollapse) addFold(side, opts);
     if (opts.onMode) todayTabs(side, "day", opts.onMode);
-    side.createSpan({ cls: "hg-todaycount", text: `${list.filter((h: Habit) => doneOf(h, ds)).length}/${list.length}` });
+    // 루틴에 묶인 습관은 한 칩으로 보여요. 눌러서 펼치면 세부 습관이 아래에 나와요
+    const rkey = (h: Habit) => { const k = (h.routine || "").normalize("NFC"); return k && opts.routines?.has(k) ? k : ""; };
+    type Item = { h: Habit } | { routine: string; kids: Habit[] };
+    const items: Item[] = [];
+    const seen = new Set<string>();
+    for (const h of list) {
+      const k = rkey(h);
+      if (!k) items.push({ h });
+      else if (!seen.has(k)) { seen.add(k); items.push({ routine: k, kids: list.filter((x: Habit) => rkey(x) === k) }); }
+    }
+    const itemDone = (it: Item) => ("h" in it ? doneOf(it.h, ds) : it.kids.every((x: Habit) => doneOf(x, ds)));
+    side.createSpan({ cls: "hg-todaycount", text: `${items.filter(itemDone).length}/${items.length}` });
 
     const lst = page.createDiv({ cls: "hg-todaylist" });
     if (!list.length) lst.createSpan({ cls: "hg-todayempty", text: tr("이 날 할 습관이 없어요") });
-    for (const h of list) {
-      const item = lst.createDiv({ cls: "hg-titem" });
+    const drawHabit = (box: HTMLElement, h: Habit) => {
+      const item = box.createDiv({ cls: "hg-titem" });
       const color = opts.colorOf(h);
       if (color) item.style.setProperty("--hg-on", color);
       if (h.kind === "check") {
@@ -238,6 +249,34 @@ export function renderTodayBar(parent: HTMLElement, habits: Habit[], today: Date
         b.addEventListener("click", () => { void opts.onValue(h, ds); });
         stopEditorGrab(b);
       }
+    };
+    const open: string[] = [];
+    for (const it of items) {
+      if ("h" in it) { drawHabit(lst, it.h); continue; }
+      const nDone = it.kids.filter((x: Habit) => doneOf(x, ds)).length;
+      const isOpen = opts.routineOpen ? opts.routineOpen(it.routine) : true;
+      if (isOpen) open.push(it.routine);
+      const item = lst.createDiv({ cls: "hg-titem hg-troutine" });
+      const color = opts.routines?.get(it.routine);
+      if (color) item.style.setProperty("--hg-on", color);
+      const all = nDone === it.kids.length;
+      const b = item.createDiv({ cls: "hg-tbtn" + (all ? " is-on" : nDone ? " is-partial" : "") });
+      b.createSpan({ cls: "hg-tcheck", text: all ? "✓" : "" });
+      b.createSpan({ text: it.routine });
+      b.createSpan({ cls: "hg-tval", text: `${nDone}/${it.kids.length}` });
+      b.createSpan({ cls: "hg-tfold", text: isOpen ? "▴" : "▾" });
+      b.setAttr("aria-label", isOpen ? tr("접기") : tr("펼치기"));
+      b.addEventListener("click", () => { void opts.onRoutineToggle?.(it.routine); });
+      stopEditorGrab(b);
+    }
+    for (const name of open) {
+      const it = items.find((x: Item): x is { routine: string; kids: Habit[] } => "routine" in x && x.routine === name);
+      if (!it) continue;
+      const box = lst.createDiv({ cls: "hg-trkids" });
+      const color = opts.routines?.get(name);
+      if (color) box.style.setProperty("--hg-on", color);
+      box.createSpan({ cls: "hg-trname", text: name });
+      for (const h of it.kids) drawHabit(box, h);
     }
   }
   window.setTimeout(() => { pager.scrollLeft = pager.scrollWidth; }, 0);

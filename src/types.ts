@@ -25,6 +25,7 @@ export interface Prefs {
   syncRequest: number;
   syncLists: string;
   habitsDir: string;
+  routineDir: string;
   archiveDir: string;
   syncDir: string;
   initialized: boolean;
@@ -32,6 +33,7 @@ export interface Prefs {
   logCursor?: Dict<number>;
   modes?: Dict<string>;
   goalsFolded?: Dict<boolean>;
+  routineFolded?: Dict<boolean>;
 }
 
 /** Month key ("YYYY-MM") -> value. */
@@ -73,6 +75,8 @@ export interface HabitBase {
   archived: boolean;
   startDate: DateStr;
   hiddenItems: string[];
+  /** Name of the routine this habit belongs to ("" = none). */
+  routine: string;
 }
 
 export interface CheckHabit extends HabitBase {
@@ -93,6 +97,14 @@ export interface MeasureHabit extends HabitBase {
 }
 
 export type Habit = CheckHabit | MeasureHabit;
+
+/** A routine: a card that groups several habits. Its file lives in the routine folder. */
+export interface RoutineInfo {
+  name: string;
+  key: string;
+  file: TFile;
+  color: string;
+}
 
 /** Where a habit's records come from (its own file and/or Reminders log lines). */
 export interface HabitTarget {
@@ -178,6 +190,10 @@ export interface TodayOpts {
   onCheck: (h: Habit, ds: DateStr) => void | Promise<unknown>;
   onValue: (h: Habit, ds: DateStr) => void | Promise<unknown>;
   onItems?: Cb<[Habit, DateStr]>;
+  /** Routine name (NFC) -> color. Habits that belong to one of these show up as one chip. */
+  routines?: Map<string, string>;
+  routineOpen?: (name: string) => boolean;
+  onRoutineToggle?: Cb<[string]>;
 }
 
 /** What the summary card on the main screen needs. */
@@ -192,4 +208,14 @@ export interface CompactOpts extends Omit<CardOpts, "mode" | "today" | "weekStar
   refDate?: Date;
   onOpen?: Cb;
   onRestore?: Cb;
+  cellLabel?: (ds: DateStr, v: number) => string;
+}
+
+/** What a routine card on the main screen needs. */
+export interface RoutineOpts extends CompactOpts {
+  folded: boolean;
+  onFold: Cb<[boolean]>;
+  onAdd: Cb;
+  onCell: (h: Habit, ds: DateStr) => void | Promise<unknown>;
+  onKid: (h: Habit) => void;
 }
